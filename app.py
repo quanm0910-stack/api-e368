@@ -24,7 +24,7 @@ BEARER_TOKEN = os.getenv(
 POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "2.0"))
 WINDOW_SIZE = int(os.getenv("WINDOW_SIZE", "250"))
 
-HISTORY_FILE = "predictions_log.json"
+HISTORY_FILE = os.getenv("HISTORY_FILE", "predictions_log.json")
 LOCK = threading.Lock()
 PREDICTIONS = {}
 LATEST_CACHE = {
@@ -35,30 +35,64 @@ LATEST_CACHE = {
 WORKER_STARTED = False
 
 
+@app.after_request
+def add_cors_headers(response):
+    """Cho phép gọi API từ file HTML / trình duyệt / webview bên ngoài."""
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    return response
+
+
 def load_predictions():
     global PREDICTIONS
-    if os.path.exists(HISTORY_FILE):
-        try:
-            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-                loaded = {}
-                for k, v in raw.items():
-                    sid = int(k)
-                    if sid >= 100000:
-                        loaded[sid] = v
-                PREDICTIONS = loaded
-        except Exception:
+    if not os.path.exists(HISTORY_FILE):
+        PREDICTIONS = {}
+        return
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
             PREDICTIONS = {}
+            return
+        loaded = {}
+        for k, v in raw.items():
+            try:
+                sid = int(str(k).lstrip("#"))
+            except (TypeError, ValueError):
+                continue
+            if sid >= 100000 and isinstance(v, dict):
+                loaded[sid] = v
+        PREDICTIONS = loaded
+    except Exception as exc:
+        print(f"[WARN] Không đọc được {HISTORY_FILE}: {exc}")
+        PREDICTIONS = {}
 
 
 def save_predictions():
-    tmp_file = f"{HISTORY_FILE}.tmp"
+    """Lưu lịch sử an toàn, không làm sập luồng nếu hệ thống file chặn ghi."""
+    parent_dir = os.path.dirname(os.path.abspath(HISTORY_FILE))
+    if parent_dir and not os.path.exists(parent_dir):
+        try:
+            os.makedirs(parent_dir, exist_ok=True)
+        except Exception:
+            pass
+
+    tmp_file = f"{HISTORY_FILE}.{os.getpid()}.tmp"
     try:
+        payload = json.dumps(PREDICTIONS, ensure_ascii=False, indent=2)
         with open(tmp_file, "w", encoding="utf-8") as f:
-            json.dump(PREDICTIONS, f, ensure_ascii=False, indent=2)
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp_file, HISTORY_FILE)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[WARN] Không ghi được {HISTORY_FILE}: {exc}")
+        try:
+            if os.path.exists(tmp_file):
+                os.remove(tmp_file)
+        except Exception:
+            pass
 
 
 load_predictions()
@@ -87,11 +121,11 @@ def sum_to_side(dice_sum: int) -> str:
     return "T" if int(dice_sum) >= 11 else "X"
 
 
-def side_to_accented(side: str) -> str:
+def side_to_accented(side: str):
     return "TÀI" if side == "T" else ("XỈU" if side == "X" else None)
 
 
-def side_to_plain(side: str) -> str:
+def side_to_plain(side: str):
     return "TAI" if side == "T" else ("XIU" if side == "X" else None)
 
 
@@ -202,12 +236,6 @@ def make_prediction_entry(sub_sessions, target_session: int):
 
 
 def process_sessions(sessions):
-    """
-    Mỗi khi có lịch sử mới:
-    1. Bù dự đoán cho mọi phiên lịch sử chưa có trong thống kê.
-    2. Đối chiếu kết quả thật cho các phiên đã dự đoán.
-    3. Sinh sẵn dự đoán cho phiên kế tiếp (latest + 1).
-    """
     if not sessions:
         return
 
@@ -217,7 +245,6 @@ def process_sessions(sessions):
     changed = False
 
     with LOCK:
-        # 1. Đảm bảo mọi phiên đã có kết quả trong lịch sử đều có bản ghi dự đoán & thống kê
         start_idx = max(1, len(sessions) - 40)
         for idx in range(start_idx, len(sessions)):
             cur_s = sessions[idx]
@@ -226,16 +253,14 @@ def process_sessions(sessions):
                 PREDICTIONS[sid] = make_prediction_entry(sessions[:idx], sid)
                 changed = True
 
-        # 2. Sinh dự đoán cho phiên kế tiếp ngay khi có lịch sử mới
         if next_session not in PREDICTIONS:
             PREDICTIONS[next_session] = make_prediction_entry(sessions, next_session)
             changed = True
 
-        # 3. Đối chiếu đúng/sai với kết quả thực tế
         for sid, rec in PREDICTIONS.items():
             if sid in actual_by_session:
                 act = actual_by_session[sid]
-                is_hit = (rec["du_doan_ky_hieu"] == act["side"])
+                is_hit = rec["du_doan_ky_hieu"] == act["side"]
                 status = "Đúng" if is_hit else "Sai"
                 if (
                     rec.get("trang_thai") != status
@@ -296,6 +321,8 @@ ensure_background_worker()
 
 @app.before_request
 def _before_req():
+    if request.method == "OPTIONS":
+        return Response("", status=204)
     ensure_background_worker()
 
 
