@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: md5-v3-predictor-api
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT
+    envVars:
+      - key: UPSTREAM_URL
+        value: https://md5.changdelamgica.xyz/api/GetListSoiCau
+      - key: BEARER_TOKEN
+        sync: false
