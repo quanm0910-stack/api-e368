@@ -8,7 +8,7 @@ import requests
 from thuat_toan_v3 import Tables, analyze, dice_to_total, token_to_result
 
 app = Flask(__name__)
-app.json.ensure_ascii = False  # Giữ nguyên tiếng Việt có dấu và icon ✅️ / ❌
+app.json.ensure_ascii = False
 
 UPSTREAM_URL = os.getenv(
     "UPSTREAM_URL",
@@ -21,8 +21,6 @@ BEARER_TOKEN = os.getenv(
 
 HISTORY_FILE = "predictions_log.json"
 LOCK = threading.Lock()
-
-# Lưu các phiên đã dự đoán: { session_id: { ... } }
 PREDICTIONS = {}
 
 
@@ -32,7 +30,13 @@ def load_predictions():
         try:
             with open(HISTORY_FILE, "r", encoding="utf-8") as f:
                 raw = json.load(f)
-                PREDICTIONS = {int(k): v for k, v in raw.items()}
+                loaded = {}
+                for k, v in raw.items():
+                    sid = int(k)
+                    # Loại bỏ các bản ghi đánh số thứ tự giả cũ nếu có
+                    if sid >= 100000:
+                        loaded[sid] = v
+                PREDICTIONS = loaded
         except Exception:
             PREDICTIONS = {}
 
@@ -80,7 +84,7 @@ def side_to_plain(side: str) -> str:
 
 
 def parse_upstream_sessions(raw_data):
-    """Chuẩn hóa danh sách phiên theo thứ tự tăng dần (cũ -> mới)."""
+    """Chuẩn hóa danh sách phiên theo GameSessionID tăng dần (cũ -> mới)."""
     if isinstance(raw_data, dict) and raw_data.get("Code") == -99:
         raise PermissionError(raw_data.get("Data", "Authorization has been denied"))
 
@@ -92,17 +96,21 @@ def parse_upstream_sessions(raw_data):
     for idx, item in enumerate(records):
         if not isinstance(item, dict):
             continue
+
         sid_raw = (
-            item.get("GameSession")
+            item.get("GameSessionID")
+            or item.get("GameSession")
             or item.get("SessionId")
             or item.get("session_id")
             or item.get("id")
-            or (idx + 1)
         )
+        if sid_raw is None:
+            continue
+
         try:
             sid = int(str(sid_raw).lstrip("#"))
         except ValueError:
-            sid = idx + 1
+            continue
 
         d1 = item.get("Dice1")
         d2 = item.get("Dice2")
@@ -224,8 +232,6 @@ def endpoint_md5():
         pred_plain = side_to_plain(pred_side)
         raw_prob = res.get("xac_suat") or 0.5
         ti_le = round(float(raw_prob) * 100, 1)
-
-        # Lấy chuỗi cầu 15 phiên gần nhất (cũ -> mới, vd: "XXXTXTXXXTTXXTX")
         cau_str = "".join(seq[-15:])
 
         with LOCK:
