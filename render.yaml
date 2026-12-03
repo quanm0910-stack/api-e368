@@ -3,7 +3,7 @@ services:
     name: md5-v3-predictor-api
     runtime: python
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT
+    startCommand: gunicorn --workers 1 app:app --bind 0.0.0.0:$PORT
     envVars:
       - key: UPSTREAM_URL
         value: https://md5.changdelamgica.xyz/api/GetListSoiCau
