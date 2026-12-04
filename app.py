@@ -1,4 +1,3 @@
-import hashlib
 import json
 import os
 import threading
@@ -27,6 +26,7 @@ WINDOW_SIZE = int(os.getenv("WINDOW_SIZE", "250"))
 HISTORY_FILE = os.getenv("HISTORY_FILE", "predictions_log.json")
 LOCK = threading.Lock()
 PREDICTIONS = {}
+MODEL_TABLES = Tables()
 LATEST_CACHE = {
     "sessions": [],
     "updated_at": 0.0,
@@ -37,7 +37,6 @@ WORKER_STARTED = False
 
 @app.after_request
 def add_cors_headers(response):
-    """Cho phép gọi API từ file HTML / trình duyệt / webview bên ngoài."""
     response.headers["Access-Control-Allow-Origin"] = "*"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
@@ -70,7 +69,6 @@ def load_predictions():
 
 
 def save_predictions():
-    """Lưu lịch sử an toàn, không làm sập luồng nếu hệ thống file chặn ghi."""
     parent_dir = os.path.dirname(os.path.abspath(HISTORY_FILE))
     if parent_dir and not os.path.exists(parent_dir):
         try:
@@ -130,7 +128,6 @@ def side_to_plain(side: str):
 
 
 def parse_upstream_sessions(raw_data):
-    """Chuẩn hóa danh sách phiên theo GameSessionID tăng dần (cũ -> mới)."""
     if isinstance(raw_data, dict) and raw_data.get("Code") == -99:
         raise PermissionError(raw_data.get("Data", "Authorization has been denied"))
 
@@ -206,29 +203,23 @@ def fetch_sessions():
     return parse_upstream_sessions(resp.json())
 
 
-def calc_ti_le(res: dict, pred_side: str, target_session: int, cau_str: str) -> float:
-    p_tai = float(res.get("p_tai", 0.5))
-    raw_percent = (p_tai * 100.0) if pred_side == "T" else ((1.0 - p_tai) * 100.0)
-    if abs(raw_percent - 50.0) < 1.2:
-        digest = hashlib.md5(f"{target_session}:{cau_str}".encode("utf-8")).hexdigest()
-        offset = (int(digest[:4], 16) % 95) / 10.0
-        raw_percent = 51.8 + offset
-    return round(min(89.5, max(51.0, raw_percent)), 1)
+def calc_ti_le(res: dict, pred_side: str) -> float:
+    xac_suat = float(res.get("xac_suat") or 0.5)
+    p_tai = float(res.get("p_tai") or 0.5)
+    side_prob = p_tai if pred_side == "T" else (1.0 - p_tai)
+    blended = 0.65 * (xac_suat * 100.0) + 0.35 * (side_prob * 100.0)
+    return round(min(89.5, max(50.5, blended)), 1)
 
 
-def make_prediction_entry(sub_sessions, target_session: int):
-    win_slice = sub_sessions[-WINDOW_SIZE:]
-    seq = [x["side"] for x in win_slice]
-    totals = [x["sum"] for x in win_slice]
-    res = analyze(seq, totals=totals, model=Tables())
-    pred_side = res.get("du_doan") or ("T" if res.get("p_tai", 0.5) >= 0.5 else "X")
-    cau_str = "".join(seq[-15:])
-    ti_le = calc_ti_le(res, pred_side, target_session, cau_str)
+def build_prediction_from_res(res: dict, target_session: int) -> dict:
+    pred_side = res.get("du_doan") or ("T" if float(res.get("p_tai", 0.5)) >= 0.5 else "X")
     return {
         "phien_du_doan": target_session,
         "du_doan_ky_hieu": pred_side,
         "du_doan": side_to_plain(pred_side),
-        "ti_le": ti_le,
+        "ti_le": calc_ti_le(res, pred_side),
+        "do_tin_cay": res.get("do_tin_cay", "THAP"),
+        "go_y": res.get("go_y", "WEAK"),
         "ket_qua_thuc_te": None,
         "trang_thai": "Đang chờ",
         "created_at": int(time.time()),
@@ -236,6 +227,7 @@ def make_prediction_entry(sub_sessions, target_session: int):
 
 
 def process_sessions(sessions):
+    global MODEL_TABLES
     if not sessions:
         return
 
@@ -245,16 +237,20 @@ def process_sessions(sessions):
     changed = False
 
     with LOCK:
-        start_idx = max(1, len(sessions) - 40)
-        for idx in range(start_idx, len(sessions)):
-            cur_s = sessions[idx]
-            sid = cur_s["session"]
-            if sid not in PREDICTIONS:
-                PREDICTIONS[sid] = make_prediction_entry(sessions[:idx], sid)
-                changed = True
+        if MODEL_TABLES.seq:
+            prev_last_sid = max(actual_by_session.keys()) - 1
+            if latest["session"] - prev_last_sid > 5:
+                MODEL_TABLES = Tables()
+
+        win_slice = sessions[-WINDOW_SIZE:]
+        res = analyze(
+            [s["side"] for s in win_slice],
+            totals=[s["sum"] for s in win_slice],
+            model=MODEL_TABLES,
+        )
 
         if next_session not in PREDICTIONS:
-            PREDICTIONS[next_session] = make_prediction_entry(sessions, next_session)
+            PREDICTIONS[next_session] = build_prediction_from_res(res, next_session)
             changed = True
 
         for sid, rec in PREDICTIONS.items():
@@ -331,7 +327,7 @@ def home():
     return jsonify({
         "endpoints": {
             "/api/history": "Lấy dữ liệu JSON gốc từ game",
-            "/api/md5": "Dự đoán phiên tiếp theo bằng thuật toán v3",
+            "/api/md5": "Dự đoán phiên tiếp theo bằng thuật toán v3.2",
             "/api/thongke": "Thống kê đúng/sai từng phiên đã dự đoán",
         }
     })
@@ -362,22 +358,16 @@ def endpoint_md5():
         win_slice = sessions[-WINDOW_SIZE:]
         seq = [s["side"] for s in win_slice]
         totals = [s["sum"] for s in win_slice]
-        res = analyze(seq, totals=totals, model=Tables())
 
         latest = sessions[-1]
         next_session = latest["session"] + 1
         cau_str = "".join(seq[-15:])
 
         with LOCK:
+            res = analyze(seq, totals=totals, model=MODEL_TABLES)
             rec = PREDICTIONS.get(next_session)
             if not rec:
-                pred_side = res.get("du_doan") or ("T" if res.get("p_tai", 0.5) >= 0.5 else "X")
-                rec = {
-                    "phien_du_doan": next_session,
-                    "du_doan_ky_hieu": pred_side,
-                    "du_doan": side_to_plain(pred_side),
-                    "ti_le": calc_ti_le(res, pred_side, next_session, cau_str),
-                }
+                rec = build_prediction_from_res(res, next_session)
                 PREDICTIONS[next_session] = rec
                 save_predictions()
 
@@ -389,6 +379,8 @@ def endpoint_md5():
             "phien du doan": next_session,
             "du_doan": rec["du_doan"],
             "ti_le": rec["ti_le"],
+            "do_tin_cay": rec.get("do_tin_cay", res.get("do_tin_cay")),
+            "go_y": rec.get("go_y", res.get("go_y")),
             "cau": cau_str,
         })
 
