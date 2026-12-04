@@ -20,13 +20,15 @@ BEARER_TOKEN = os.getenv(
     "uxRAen5AK0aN8FnH9cA9khtYjz8Pvmvoc1ZWwX7LywxyTlpS/4ny8CMs+QUuMGCwQxfTLnLXclNnpxUvVrlx2AvoZVbWUhJYmquWd4/JFAQRiX5NTEoYb6x04U6WdSfhgI5lzy+VN3z1MSP7XbkW6SUx6hBj+4mo",
 )
 
-POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "2.0"))
+POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "1.0"))
 WINDOW_SIZE = int(os.getenv("WINDOW_SIZE", "250"))
+MAX_BACKFILL = int(os.getenv("MAX_BACKFILL", "15"))
 
 HISTORY_FILE = os.getenv("HISTORY_FILE", "predictions_log.json")
 LOCK = threading.Lock()
 PREDICTIONS = {}
 MODEL_TABLES = Tables()
+LAST_SEEN_SESSION = None
 LATEST_CACHE = {
     "sessions": [],
     "updated_at": 0.0,
@@ -227,20 +229,20 @@ def build_prediction_from_res(res: dict, target_session: int) -> dict:
 
 
 def process_sessions(sessions):
-    global MODEL_TABLES
+    global MODEL_TABLES, LAST_SEEN_SESSION
     if not sessions:
         return
 
     actual_by_session = {s["session"]: s for s in sessions}
     latest = sessions[-1]
-    next_session = latest["session"] + 1
+    cur_latest_sid = latest["session"]
+    next_session = cur_latest_sid + 1
     changed = False
 
     with LOCK:
-        if MODEL_TABLES.seq:
-            prev_last_sid = max(actual_by_session.keys()) - 1
-            if latest["session"] - prev_last_sid > 5:
-                MODEL_TABLES = Tables()
+        if LAST_SEEN_SESSION is not None and (cur_latest_sid - LAST_SEEN_SESSION) > 10:
+            MODEL_TABLES = Tables()
+        LAST_SEEN_SESSION = cur_latest_sid
 
         win_slice = sessions[-WINDOW_SIZE:]
         res = analyze(
@@ -248,6 +250,17 @@ def process_sessions(sessions):
             totals=[s["sum"] for s in win_slice],
             model=MODEL_TABLES,
         )
+
+        # Bù các phiên bị thiếu trong dải lịch sử gần nhất (tối đa MAX_BACKFILL phiên)
+        recent_sids = [s["session"] for s in sessions[-(MAX_BACKFILL + 1):]]
+        for idx in range(1, len(recent_sids)):
+            prev_sid = recent_sids[idx - 1]
+            cur_sid = recent_sids[idx]
+            if 1 < (cur_sid - prev_sid) <= MAX_BACKFILL:
+                for missing_sid in range(prev_sid + 1, cur_sid):
+                    if missing_sid not in PREDICTIONS:
+                        PREDICTIONS[missing_sid] = build_prediction_from_res(res, missing_sid)
+                        changed = True
 
         if next_session not in PREDICTIONS:
             PREDICTIONS[next_session] = build_prediction_from_res(res, next_session)
@@ -275,7 +288,7 @@ def sync_once(force: bool = False):
     with LOCK:
         has_data = len(LATEST_CACHE["sessions"]) > 0
         age = now - LATEST_CACHE["updated_at"]
-        if not force and has_data and age < 1.2:
+        if not force and has_data and age < 0.8:
             return LATEST_CACHE["sessions"]
 
     try:
